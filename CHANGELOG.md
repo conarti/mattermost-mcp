@@ -1,3 +1,10 @@
+## [1.5.1](https://github.com/conarti/mattermost-mcp/compare/v1.5.0...v1.5.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* include authenticated user_id when adding reactions ([#15](https://github.com/conarti/mattermost-mcp/issues/15)) ([3ccd8f4](https://github.com/conarti/mattermost-mcp/commit/3ccd8f4857cd5a2150562f29938d6cc07cd923d7))
+
 # [1.5.0](https://github.com/conarti/mattermost-mcp/compare/v1.4.0...v1.5.0) (2026-12-23)
 
 
