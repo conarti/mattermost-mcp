@@ -1,3 +1,10 @@
+# [1.5.0](https://github.com/conarti/mattermost-mcp/compare/v1.4.0...v1.5.0) (2026-12-23)
+
+
+### Features
+
+* add file upload tool and message attachments ([f15db09](https://github.com/conarti/mattermost-mcp/commit/f15db090e92cd46e36e032405c67226572e653de))
+
 # [1.4.0](https://github.com/conarti/mattermost-mcp/compare/v1.3.0...v1.4.0) (2026-09-30)
 
 
