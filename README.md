@@ -306,23 +306,37 @@ The first tool call opens the sign-in window and, on the first sign-in, download
 
 | Tool | Description |
 |------|-------------|
-| `mattermost_post_message` | Post a new message to a channel |
-| `mattermost_reply_to_thread` | Reply to a specific message thread |
+| `mattermost_post_message` | Post a new message to a channel, optionally with file attachments (`file_paths`, `file_ids`) |
+| `mattermost_reply_to_thread` | Reply to a specific message thread, optionally with file attachments (`file_paths`, `file_ids`) |
 | `mattermost_add_reaction` | Add an emoji reaction to a message |
 | `mattermost_get_thread_replies` | Get all replies in a thread |
 | `mattermost_get_post` | Get a single message by ID (text, author, channel, creation and edit time, thread root, attachments) |
-| `mattermost_edit_post` | Replace the text of an existing message and return `id`, `message` and `edit_at` |
+| `mattermost_edit_post` | Update the text and/or file attachments of an existing message and return `id`, `message`, `edit_at` and attachments |
 
-Posts with attachments in `mattermost_get_channel_history` and `mattermost_get_thread_replies` (including `root_post`) include `file_ids` and `files` (`id`, `name`, `extension`, `size`, `mime_type`, and `width`/`height` for images). Posts without attachments have neither field.
+Posts with attachments in `mattermost_get_channel_history`, `mattermost_get_thread_replies` (including `root_post`), `mattermost_get_post`, `mattermost_post_message`, `mattermost_reply_to_thread` and `mattermost_edit_post` include `file_ids` and `files` (`id`, `name`, `extension`, `size`, `mime_type`, and `width`/`height` for images). Posts without attachments have neither field.
 
-`mattermost_edit_post` takes `post_id` and `message`. Mattermost marks an edited post as "Edited" for everyone in the channel. Only the post author or a user with permission to edit others' posts can edit it: a 403 returns the server text with that hint, and other errors (for example 400 when the edit time limit has passed) return the server text as is. Both tools reject a `post_id` that is not a 26-character Mattermost id before sending any request.
+`mattermost_post_message` and `mattermost_reply_to_thread` accept optional `file_paths` (local files streamed to Mattermost; a leading `~` expands to your home directory and relative paths resolve from the server working directory) and `file_ids` (already uploaded 26-character Mattermost file IDs), up to 5 files per post. When attachments are provided, `message` is optional and defaults to `""`.
+
+`mattermost_edit_post` takes `post_id` and any combination of `message`, `file_paths` and `file_ids`:
+- Passing only `file_paths` appends the uploaded files to the post's existing attachments.
+- Passing `file_ids` (including `[]` to remove all existing attachments) sets the base list of attachments to keep before appending `file_paths`.
+- Omitting `message` when editing attachments leaves the current message text unchanged.
+
+Mattermost marks an edited post as "Edited" for everyone in the channel. Only the post author or a user with permission to edit others' posts can edit it: a 403 returns the server text with that hint, and other errors (for example 400 when the edit time limit has passed) return the server text as is. Tools reject invalid 26-character Mattermost IDs and missing/unreadable local files before sending any upload request.
 
 ### File Tools
 
 | Tool | Description |
 |------|-------------|
+| `mattermost_upload_file` | Upload a local file for a channel and return its `id` and metadata |
 | `mattermost_get_file_info` | Get metadata of an attached file (name, extension, size, MIME type, image size, post ID) |
 | `mattermost_download_file` | Download an attached file to the local disk and return its absolute path and metadata |
+
+#### `mattermost_upload_file` Options
+
+- `channel_id` (required): The 26-character ID of the channel where the file will be posted
+- `file_path` (required): Path to the local file (`~` expands to your home directory, relative paths resolve from the server working directory)
+- `filename` (optional): File name to use in Mattermost instead of the local basename (useful for temporary files; must not contain path separators)
 
 #### `mattermost_download_file` Options
 

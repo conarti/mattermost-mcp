@@ -1,5 +1,11 @@
 import { Readable } from 'node:stream';
-import { AUTHORIZATION_HEADER_NAME, BEARER_TOKEN_PREFIX, CONTENT_TYPE_HEADER_NAME } from '../../src/authentication/constants.js';
+import { buffer } from 'node:stream/consumers';
+import {
+  AUTHORIZATION_HEADER_NAME,
+  BEARER_TOKEN_PREFIX,
+  CONTENT_LENGTH_HEADER_NAME,
+  CONTENT_TYPE_HEADER_NAME,
+} from '../../src/authentication/constants.js';
 import type { HttpFetch, HttpRequest, HttpResponse } from '../../src/types.js';
 
 export interface FakeHttpRecord {
@@ -7,7 +13,9 @@ export interface FakeHttpRecord {
   readonly url: string;
   readonly authorization: string | undefined;
   readonly contentType: string | undefined;
+  readonly contentLength: string | undefined;
   readonly body: string | undefined;
+  readonly bodyBytes: Uint8Array | undefined;
   readonly signal: AbortSignal | undefined;
   readonly redirect: HttpRequest['redirect'];
 }
@@ -26,9 +34,11 @@ export type FakeHttpScenario = (token: string | undefined, record: FakeHttpRecor
 
 const STATUS_TEXTS: Readonly<Record<number, string>> = {
   200: 'OK',
+  201: 'Created',
   401: 'Unauthorized',
   403: 'Forbidden',
   404: 'Not Found',
+  413: 'Payload Too Large',
   500: 'Internal Server Error',
 };
 
@@ -61,12 +71,25 @@ export class FakeHttp {
 
   constructor(private scenario: FakeHttpScenario) {
     this.fetch = async (url, request) => {
+      let body: string | undefined;
+      let bodyBytes: Uint8Array | undefined;
+      if (typeof request.body === 'string') {
+        body = request.body;
+        bodyBytes = new Uint8Array(Buffer.from(request.body, 'utf8'));
+      } else if (request.body !== undefined) {
+        const rawBuffer = await buffer(request.body);
+        body = rawBuffer.toString('utf8');
+        bodyBytes = new Uint8Array(rawBuffer);
+      }
+
       const record: FakeHttpRecord = {
         method: request.method,
         url,
         authorization: request.headers[AUTHORIZATION_HEADER_NAME],
         contentType: request.headers[CONTENT_TYPE_HEADER_NAME],
-        body: request.body,
+        contentLength: request.headers[CONTENT_LENGTH_HEADER_NAME],
+        body,
+        bodyBytes,
         signal: request.signal,
         redirect: request.redirect,
       };

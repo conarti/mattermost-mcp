@@ -1,13 +1,14 @@
 import { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { constants as fsConstants, createReadStream, createWriteStream } from "node:fs";
+import { access, mkdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { HTTP_STATUS_FORBIDDEN, HTTP_STATUS_NOT_FOUND } from "../authentication/constants.js";
 import { MattermostClient, MattermostRequestError } from "../client.js";
-import { DownloadFileArgs, FileInfo, GetFileInfoArgs } from "../types.js";
+import { DownloadFileArgs, FileInfo, GetFileInfoArgs, UploadFileArgs, UploadFileStreamInput } from "../types.js";
 import { createErrorResult } from "./errorResult.js";
 import { isValidMattermostId } from "./mattermostId.js";
 import { formatFile } from "./postFormatting.js";
@@ -17,11 +18,21 @@ export const PARTIAL_FILE_SUFFIX = ".part";
 export const INLINE_IMAGE_MAX_BYTES = 1024 * 1024;
 /** Только растровые форматы: SVG и редкие типы клиенты MCP отвергают */
 export const INLINE_IMAGE_MIME_TYPES: readonly string[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+export const MAX_POST_ATTACHMENTS = 5;
 export const INVALID_FILE_ID_MESSAGE = "Invalid file_id: expected a 26-character Mattermost id";
+export const INVALID_CHANNEL_ID_MESSAGE = "Invalid channel_id: expected a 26-character Mattermost id";
+export const INVALID_FILE_IDS_MESSAGE = "Invalid file_ids: expected an array of 26-character Mattermost ids";
+export const INVALID_FILE_PATHS_MESSAGE = "Invalid file_paths: expected an array of local file paths";
+export const INVALID_FILE_PATH_MESSAGE = "Invalid file_path: expected a non-empty string";
+export const INVALID_FILENAME_MESSAGE = "Invalid filename: expected a single file name without path separators";
+export const TOO_MANY_ATTACHMENTS_MESSAGE = `Too many attachments: Mattermost allows at most ${MAX_POST_ATTACHMENTS} files per post`;
+export const MISSING_UPLOADED_FILE_INFO_MESSAGE = "Failed to upload file: server response did not include file metadata";
 export const INLINE_SKIPPED_SIZE_REASON = "Inline skipped: file is larger than 1 MB";
 export const INLINE_SKIPPED_READ_FAILED_REASON = "Inline skipped: the saved file could not be read";
 
 const FILE_NOT_FOUND_ERROR_CODE = "ENOENT";
+const NOT_FOUND_ERROR_CODES = ["ENOENT", "ENOTDIR"];
+const PERMISSION_DENIED_ERROR_CODES = ["EACCES", "EPERM"];
 const HOME_DIRECTORY_SHORTCUT = "~";
 const HOME_DIRECTORY_PREFIXES = ["~/", "~\\"];
 const PATH_SEPARATOR_PATTERN = /[\\/]/;
@@ -40,6 +51,18 @@ export function createFileForbiddenMessage(fileId: string): string {
   return `No permission to access file ${fileId}`;
 }
 
+export function createLocalFileNotFoundMessage(filePath: string): string {
+  return `Local file not found: ${filePath}`;
+}
+
+export function createNotRegularFileMessage(filePath: string): string {
+  return `Path is not a regular file: ${filePath}`;
+}
+
+export function createLocalFilePermissionDeniedMessage(filePath: string): string {
+  return `No permission to read local file: ${filePath}`;
+}
+
 /** Операции с диском после скачивания, подменяются в тестах без глобальных моков */
 export interface DownloadFileSystem {
   rm(path: string, options: { force: boolean }): Promise<void>;
@@ -54,7 +77,32 @@ export interface DownloadFileDependencies {
   fileSystem?: DownloadFileSystem;
 }
 
+/** Операции чтения локального файла перед загрузкой, подменяются в тестах */
+export interface UploadFileSystem {
+  stat(path: string): Promise<{ size: number; isFile(): boolean; isDirectory(): boolean }>;
+  access(path: string, mode?: number): Promise<void>;
+  createReadStream(path: string, options?: { start?: number; end?: number }): NodeJS.ReadableStream;
+}
+
+export interface UploadFileDependencies {
+  homeDirectory: string;
+  cwd: string;
+  fileSystem?: UploadFileSystem;
+}
+
 const NODE_FILE_SYSTEM: DownloadFileSystem = { rm, stat, readFile };
+const NODE_UPLOAD_FILE_SYSTEM: UploadFileSystem = {
+  stat,
+  access,
+  createReadStream: (path, options) => createReadStream(path, options),
+};
+
+export function createDefaultUploadFileDependencies(): UploadFileDependencies {
+  return {
+    homeDirectory: homedir(),
+    cwd: process.cwd(),
+  };
+}
 
 export type InlineImageDecision = { inline: true } | { inline: false; reason: string };
 
@@ -103,6 +151,32 @@ export const downloadFileTool: Tool = {
       },
     },
     required: ["file_id"],
+  },
+};
+
+export const uploadFileTool: Tool = {
+  name: "mattermost_upload_file",
+  description:
+    "Upload a local file to Mattermost for a channel and return its file ID and metadata (name, extension, size, MIME type, image width and height). " +
+    "The returned id can be passed in file_ids of mattermost_post_message, mattermost_reply_to_thread or mattermost_edit_post. " +
+    "A leading ~ in file_path is expanded to the home directory, relative paths are resolved from the server working directory.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      channel_id: {
+        type: "string",
+        description: "The ID of the channel where the file will be posted (26 characters)",
+      },
+      file_path: {
+        type: "string",
+        description: "Path to the local file to upload. A leading ~ expands to the home directory, relative paths resolve from the server working directory.",
+      },
+      filename: {
+        type: "string",
+        description: "Optional file name to use in Mattermost instead of the local file's basename (must not contain path separators)",
+      },
+    },
+    required: ["channel_id", "file_path"],
   },
 };
 
@@ -279,5 +353,141 @@ export async function handleDownloadFile(
     }
     console.error("Error downloading file:", error);
     return createErrorResult(describeFileError(error, file_id));
+  }
+}
+
+export function isValidExplicitFileName(fileName: unknown): fileName is string {
+  return (
+    typeof fileName === "string" &&
+    !PATH_SEPARATOR_PATTERN.test(fileName) &&
+    !NAMES_OUTSIDE_DIRECTORY.includes(fileName)
+  );
+}
+
+export async function prepareLocalFileForUpload(
+  filePath: unknown,
+  explicitFileName: unknown,
+  dependencies: UploadFileDependencies = createDefaultUploadFileDependencies()
+): Promise<{ ok: true; file: UploadFileStreamInput } | { ok: false; error: string }> {
+  if (typeof filePath !== "string" || filePath.trim() === "") {
+    return { ok: false, error: INVALID_FILE_PATH_MESSAGE };
+  }
+  if (explicitFileName !== undefined && !isValidExplicitFileName(explicitFileName)) {
+    return { ok: false, error: INVALID_FILENAME_MESSAGE };
+  }
+
+  const { homeDirectory, cwd, fileSystem = NODE_UPLOAD_FILE_SYSTEM } = dependencies;
+  const expandedPath = expandHomeDirectory(filePath, homeDirectory);
+  const resolvedPath = resolve(cwd, expandedPath);
+
+  let stats: { size: number; isFile(): boolean; isDirectory(): boolean };
+  try {
+    stats = await fileSystem.stat(resolvedPath);
+  } catch (error) {
+    if (NOT_FOUND_ERROR_CODES.some((code) => isErrorWithCode(error, code))) {
+      return { ok: false, error: createLocalFileNotFoundMessage(filePath) };
+    }
+    if (PERMISSION_DENIED_ERROR_CODES.some((code) => isErrorWithCode(error, code))) {
+      return { ok: false, error: createLocalFilePermissionDeniedMessage(filePath) };
+    }
+    throw error;
+  }
+
+  if (!stats.isFile()) {
+    return { ok: false, error: createNotRegularFileMessage(filePath) };
+  }
+
+  try {
+    await fileSystem.access(resolvedPath, fsConstants.R_OK);
+  } catch (error) {
+    if (NOT_FOUND_ERROR_CODES.some((code) => isErrorWithCode(error, code))) {
+      return { ok: false, error: createLocalFileNotFoundMessage(filePath) };
+    }
+    if (PERMISSION_DENIED_ERROR_CODES.some((code) => isErrorWithCode(error, code))) {
+      return { ok: false, error: createLocalFilePermissionDeniedMessage(filePath) };
+    }
+    throw error;
+  }
+
+  const resolvedName = explicitFileName ?? basename(resolvedPath);
+  if (!isValidExplicitFileName(resolvedName)) {
+    return { ok: false, error: createNotRegularFileMessage(filePath) };
+  }
+
+  return {
+    ok: true,
+    file: {
+      fileName: resolvedName,
+      byteLength: stats.size,
+      createStream: () =>
+        stats.size === 0
+          ? Readable.from([], { objectMode: false })
+          : fileSystem.createReadStream(resolvedPath, { start: 0, end: stats.size - 1 }),
+    },
+  };
+}
+
+export async function prepareLocalFilesForUpload(
+  filePaths: readonly unknown[],
+  dependencies: UploadFileDependencies = createDefaultUploadFileDependencies()
+): Promise<{ ok: true; files: UploadFileStreamInput[] } | { ok: false; error: string }> {
+  const files: UploadFileStreamInput[] = [];
+  for (const filePath of filePaths) {
+    const prepared = await prepareLocalFileForUpload(filePath, undefined, dependencies);
+    if (!prepared.ok) {
+      return prepared;
+    }
+    files.push(prepared.file);
+  }
+  return { ok: true, files };
+}
+
+export async function uploadPreparedFiles(
+  client: MattermostClient,
+  channelId: string,
+  files: readonly UploadFileStreamInput[]
+): Promise<FileInfo[]> {
+  const uploadedFiles = await client.uploadFiles(channelId, files);
+  if (uploadedFiles.length !== files.length) {
+    throw new Error(MISSING_UPLOADED_FILE_INFO_MESSAGE);
+  }
+  return uploadedFiles;
+}
+
+export async function handleUploadFile(
+  client: MattermostClient,
+  args: UploadFileArgs,
+  dependencies: UploadFileDependencies = createDefaultUploadFileDependencies()
+) {
+  const { channel_id, file_path, filename } = args;
+  if (!isValidMattermostId(channel_id)) {
+    return createErrorResult(INVALID_CHANNEL_ID_MESSAGE);
+  }
+
+  let prepared;
+  try {
+    prepared = await prepareLocalFileForUpload(file_path, filename, dependencies);
+  } catch (error) {
+    console.error("Error preparing file for upload:", error);
+    return createErrorResult(error instanceof Error ? error.message : String(error));
+  }
+  if (!prepared.ok) {
+    return createErrorResult(prepared.error);
+  }
+
+  try {
+    const [fileInfo] = await uploadPreparedFiles(client, channel_id, [prepared.file]);
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify(formatFile(fileInfo), null, 2),
+        },
+      ],
+    };
+  } catch (error) {
+    console.error("Error uploading file:", error);
+    return createErrorResult(error instanceof Error ? error.message : String(error));
   }
 }

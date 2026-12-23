@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import fetch from 'node-fetch';
 import { AuthenticationMode, Config, loadConfig } from './config.js';
 import {
@@ -5,6 +7,7 @@ import {
   AUTHENTICATION_MODES,
   AUTHORIZATION_HEADER_NAME,
   BEARER_TOKEN_PREFIX,
+  CONTENT_LENGTH_HEADER_NAME,
   CONTENT_TYPE_HEADER_NAME,
   CURRENT_USER_API_PATH,
   HTTP_GET_METHOD,
@@ -12,6 +15,7 @@ import {
   HTTP_PUT_METHOD,
   HTTP_STATUS_UNAUTHORIZED,
   JSON_CONTENT_TYPE,
+  MULTIPART_FORM_DATA_CONTENT_TYPE_PREFIX,
 } from './authentication/constants.js';
 import { MattermostAuthenticationError, createStderrAuthenticationLogger } from './authentication/runtime.js';
 import {
@@ -30,6 +34,8 @@ import {
   PostsResponse,
   ChannelsResponse,
   UsersResponse,
+  UploadFileStreamInput,
+  UploadFilesResponse,
   HttpFetch,
   HttpRequest,
   HttpResponse
@@ -39,8 +45,80 @@ const REQUEST_STILL_UNAUTHORIZED_MESSAGE = 'request still unauthorized after sig
 const UNAUTHORIZED_AFTER_SIGN_IN_STATUS_DESCRIPTION = `${HTTP_STATUS_UNAUTHORIZED} Unauthorized after sign-in`;
 const REQUEST_CANCELLED_LOG_MESSAGE = 'caller cancelled, request not sent';
 const REQUEST_CANCELLED_DESCRIPTION = 'request cancelled by caller';
+const MULTIPART_BOUNDARY_PREFIX = '----mattermost-mcp-';
+const MULTIPART_LINE_BREAK = '\r\n';
+const OCTET_STREAM_CONTENT_TYPE = 'application/octet-stream';
 
 const authenticationLogger = createStderrAuthenticationLogger();
+
+function escapeMultipartHeaderParameter(value: string): string {
+  return value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
+}
+
+function buildMultipartUploadRequest(
+  channelId: string,
+  files: readonly UploadFileStreamInput[],
+  boundary: string,
+): { headers: Record<string, string>; body: NodeJS.ReadableStream } {
+  const channelPart = Buffer.from(
+    `--${boundary}${MULTIPART_LINE_BREAK}` +
+      `Content-Disposition: form-data; name="channel_id"${MULTIPART_LINE_BREAK}${MULTIPART_LINE_BREAK}` +
+      `${channelId.replace(/\r(?!\n)|(?<!\r)\n/g, MULTIPART_LINE_BREAK)}${MULTIPART_LINE_BREAK}`,
+    'utf8',
+  );
+  const fileTrailer = Buffer.from(MULTIPART_LINE_BREAK, 'utf8');
+  const closingPart = Buffer.from(`--${boundary}--${MULTIPART_LINE_BREAK}`, 'utf8');
+
+  const preparedParts = files.map((file) => ({
+    file,
+    header: Buffer.from(
+      `--${boundary}${MULTIPART_LINE_BREAK}` +
+        `Content-Disposition: form-data; name="files"; filename="${escapeMultipartHeaderParameter(file.fileName)}"${MULTIPART_LINE_BREAK}` +
+        `Content-Type: ${OCTET_STREAM_CONTENT_TYPE}${MULTIPART_LINE_BREAK}${MULTIPART_LINE_BREAK}`,
+      'utf8',
+    ),
+  }));
+
+  const contentLength =
+    channelPart.byteLength +
+    preparedParts.reduce((sum, { file, header }) => sum + header.byteLength + file.byteLength + fileTrailer.byteLength, 0) +
+    closingPart.byteLength;
+
+  const body = Readable.from(
+    (async function* (): AsyncGenerator<Buffer> {
+      yield channelPart;
+      for (const { file, header } of preparedParts) {
+        yield header;
+        let yieldedBytes = 0;
+        if (file.byteLength > 0) {
+          for await (const chunk of file.createStream()) {
+            const bufferChunk = Buffer.isBuffer(chunk)
+              ? chunk
+              : typeof chunk === 'string'
+                ? Buffer.from(chunk, 'utf8')
+                : Buffer.from(chunk as Uint8Array);
+            yieldedBytes += bufferChunk.byteLength;
+            yield bufferChunk;
+          }
+        }
+        if (yieldedBytes !== file.byteLength) {
+          throw new Error(`File size changed during upload of ${file.fileName}`);
+        }
+        yield fileTrailer;
+      }
+      yield closingPart;
+    })(),
+    { objectMode: false },
+  );
+
+  return {
+    headers: {
+      [CONTENT_TYPE_HEADER_NAME]: `${MULTIPART_FORM_DATA_CONTENT_TYPE_PREFIX}${boundary}`,
+      [CONTENT_LENGTH_HEADER_NAME]: contentLength.toString(),
+    },
+    body,
+  };
+}
 
 const nodeFetchImplementation: HttpFetch = (url, request) =>
   fetch(url, {
@@ -56,12 +134,15 @@ export interface MattermostClientDependencies {
   tokenProvider?: TokenProvider;
   fetchImplementation?: HttpFetch;
   callContext?: RequestCallContext;
+  createMultipartBoundary?: () => string;
 }
 
 interface MattermostRequestOptions {
   method: HttpRequest['method'];
   url: string;
   body?: unknown;
+  /** Фабрика потокового тела и заголовков: создаётся заново при повторе после 401 */
+  createRawRequest?: () => { headers: Record<string, string>; body: NodeJS.ReadableStream };
   failureMessage: string;
   includeResponseBodyInError: boolean;
   /** Статус ответа и тело ошибки в stderr, как делал getChannels в 1.1.2 */
@@ -85,6 +166,7 @@ export class MattermostClient {
   private readonly tokenProvider: TokenProvider;
   private readonly fetchImplementation: HttpFetch;
   private readonly callContext: RequestCallContext;
+  private readonly createMultipartBoundary: () => string;
   private baseUrl: string;
   private teamId: string;
 
@@ -93,6 +175,7 @@ export class MattermostClient {
     this.fetchImplementation = dependencies.fetchImplementation ?? nodeFetchImplementation;
     this.tokenProvider = dependencies.tokenProvider ?? createTokenProvider(this.config, this.fetchImplementation);
     this.callContext = dependencies.callContext ?? BACKGROUND_CALL_CONTEXT;
+    this.createMultipartBoundary = dependencies.createMultipartBoundary ?? (() => `${MULTIPART_BOUNDARY_PREFIX}${randomUUID()}`);
     this.baseUrl = this.config.mattermostUrl;
     this.teamId = this.config.teamId;
   }
@@ -104,6 +187,7 @@ export class MattermostClient {
       tokenProvider: this.tokenProvider,
       fetchImplementation: this.fetchImplementation,
       callContext,
+      createMultipartBoundary: this.createMultipartBoundary,
     });
   }
 
@@ -173,13 +257,18 @@ export class MattermostClient {
   }
 
   private async send(options: MattermostRequestOptions, token: string): Promise<HttpResponse> {
+    const rawRequest = options.createRawRequest?.();
     const response = await this.fetchImplementation(options.url, {
       method: options.method,
       headers: {
         [AUTHORIZATION_HEADER_NAME]: `${BEARER_TOKEN_PREFIX}${token}`,
-        ...(options.sendJsonContentType === false ? {} : { [CONTENT_TYPE_HEADER_NAME]: JSON_CONTENT_TYPE }),
+        ...(rawRequest !== undefined
+          ? rawRequest.headers
+          : options.sendJsonContentType === false
+            ? {}
+            : { [CONTENT_TYPE_HEADER_NAME]: JSON_CONTENT_TYPE }),
       },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      body: rawRequest !== undefined ? rawRequest.body : options.body === undefined ? undefined : JSON.stringify(options.body),
       signal: this.cancellationSignal,
     });
 
@@ -245,14 +334,15 @@ export class MattermostClient {
     });
   }
 
-  async createPost(channelId: string, message: string, rootId?: string): Promise<Post> {
+  async createPost(channelId: string, message: string, rootId?: string, fileIds?: string[]): Promise<Post> {
     return this.request<Post>({
       method: HTTP_POST_METHOD,
       url: `${this.baseUrl}/posts`,
       body: {
         channel_id: channelId,
         message,
-        root_id: rootId || ''
+        root_id: rootId || '',
+        ...(fileIds === undefined ? {} : { file_ids: fileIds }),
       },
       failureMessage: 'Failed to create post',
       includeResponseBodyInError: false,
@@ -350,11 +440,14 @@ export class MattermostClient {
     });
   }
 
-  async patchPost(postId: string, message: string): Promise<Post> {
+  async patchPost(postId: string, message?: string, fileIds?: string[]): Promise<Post> {
     return this.request<Post>({
       method: HTTP_PUT_METHOD,
       url: `${this.baseUrl}/posts/${postId}/patch`,
-      body: { message },
+      body: {
+        ...(message === undefined ? {} : { message }),
+        ...(fileIds === undefined ? {} : { file_ids: fileIds }),
+      },
       failureMessage: 'Failed to edit post',
       /* Текст сервера объясняет отказ при 400 и 403 */
       includeResponseBodyInError: true,
@@ -386,6 +479,20 @@ export class MattermostClient {
       failureMessage: 'Failed to download file',
       includeResponseBodyInError: false,
     });
+  }
+
+  async uploadFiles(channelId: string, files: readonly UploadFileStreamInput[]): Promise<FileInfo[]> {
+    if (files.length === 0) {
+      throw new Error('Failed to upload file: no files provided');
+    }
+    const response = await this.request<UploadFilesResponse>({
+      method: HTTP_POST_METHOD,
+      url: `${this.baseUrl}/files`,
+      createRawRequest: () => buildMultipartUploadRequest(channelId, files, this.createMultipartBoundary()),
+      failureMessage: 'Failed to upload file',
+      includeResponseBodyInError: true,
+    });
+    return Array.isArray(response.file_infos) ? response.file_infos : [];
   }
 
   async addReaction(postId: string, emojiName: string): Promise<Reaction> {

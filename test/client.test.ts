@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { access, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { after, test } from 'node:test';
 import { inspect } from 'node:util';
@@ -9,6 +10,7 @@ import {
   AUTHENTICATION_ERROR_CODES,
   AUTHENTICATION_MODES,
   JSON_CONTENT_TYPE,
+  MULTIPART_FORM_DATA_CONTENT_TYPE_PREFIX,
   SESSION_COOKIE_NAME,
 } from '../src/authentication/constants.js';
 import { MattermostAuthenticationError } from '../src/authentication/runtime.js';
@@ -51,7 +53,19 @@ const SERVER_ERROR_BODY = '{"id":"app.internal_failure"}';
 const CHANNEL_ID = 'channel-1';
 const FILE_ID = 'file-1';
 const FILE_URL = `${MATTERMOST_URL}/files/${FILE_ID}`;
+const FILES_UPLOAD_URL = `${MATTERMOST_URL}/files`;
 const FILE_BYTES = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0xff, 0x0a]);
+const UPLOAD_BOUNDARY = 'test-upload-boundary';
+const UPLOAD_SAMPLE_TEXT = 'hello attachment';
+const EXPECTED_UPLOAD_BODY =
+  `--${UPLOAD_BOUNDARY}\r\n` +
+  `Content-Disposition: form-data; name="channel_id"\r\n\r\n` +
+  `${CHANNEL_ID}\r\n` +
+  `--${UPLOAD_BOUNDARY}\r\n` +
+  `Content-Disposition: form-data; name="files"; filename="note.txt"\r\n` +
+  `Content-Type: application/octet-stream\r\n\r\n` +
+  `${UPLOAD_SAMPLE_TEXT}\r\n` +
+  `--${UPLOAD_BOUNDARY}--\r\n`;
 const NON_API_MEMBER_NAMES = [
   'constructor',
   'withCallContext',
@@ -115,7 +129,12 @@ function createInteractiveContext(): RequestCallContext {
 }
 
 function createClient(tokenProvider: TokenProvider, http: FakeHttp): MattermostClient {
-  return new MattermostClient({ config: CONFIG, tokenProvider, fetchImplementation: http.fetch });
+  return new MattermostClient({
+    config: CONFIG,
+    tokenProvider,
+    fetchImplementation: http.fetch,
+    createMultipartBoundary: () => UPLOAD_BOUNDARY,
+  });
 }
 
 function describeRequests(records: readonly FakeHttpRecord[]): Array<Pick<FakeHttpRecord, 'method' | 'url' | 'body'>> {
@@ -206,6 +225,19 @@ const PUBLIC_METHOD_CALLS: readonly PublicMethodCall[] = [
     serverErrorMessage: `Failed to download file: ${SERVER_ERROR_STATUS_DESCRIPTION}`,
   },
   {
+    name: 'uploadFiles',
+    call: (client) =>
+      client.uploadFiles(CHANNEL_ID, [
+        {
+          fileName: 'note.txt',
+          byteLength: Buffer.byteLength(UPLOAD_SAMPLE_TEXT),
+          createStream: () => Readable.from([Buffer.from(UPLOAD_SAMPLE_TEXT)], { objectMode: false }),
+        },
+      ]),
+    expectedRequests: [{ method: 'POST', url: FILES_UPLOAD_URL, body: EXPECTED_UPLOAD_BODY }],
+    serverErrorMessage: `Failed to upload file: ${SERVER_ERROR_STATUS_DESCRIPTION} - ${SERVER_ERROR_BODY}`,
+  },
+  {
     name: 'addReaction',
     call: (client) => client.addReaction('post-1', 'thumbsup'),
     expectedRequests: [{ method: 'POST', url: `${MATTERMOST_URL}/reactions`, body: '{"post_id":"post-1","emoji_name":"thumbsup"}' }],
@@ -253,7 +285,7 @@ test('C1: every public method sends the current provider token and keeps its req
       typeof Object.getOwnPropertyDescriptor(MattermostClient.prototype, name)?.value === 'function' &&
       !NON_API_MEMBER_NAMES.includes(name),
   );
-  assert.equal(PUBLIC_METHOD_CALLS.length, 16);
+  assert.equal(PUBLIC_METHOD_CALLS.length, 17);
   assert.deepEqual([...prototypeMethodNames].sort(), PUBLIC_METHOD_CALLS.map(({ name }) => name).sort());
 
   const provider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, FIRST_PROVIDER_TOKEN, undefined);
@@ -717,4 +749,114 @@ test('C13: failed responses carry the HTTP status in MattermostRequestError with
       return true;
     });
   }
+});
+
+test('C14: uploadFiles streams multipart binary and empty files with Content-Length and recreates the stream after a 401 retry', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const interactiveContext = createInteractiveContext();
+  let streamCreations = 0;
+  const uploadedFileInfo = {
+    id: FILE_ID,
+    name: 'quote"line.png',
+    extension: 'png',
+    size: FILE_BYTES.byteLength,
+    mime_type: 'image/png',
+  };
+  const emptyFileInfo = {
+    id: 'file-2',
+    name: 'empty.txt',
+    extension: 'txt',
+    size: 0,
+    mime_type: 'text/plain',
+  };
+  const recoveringProvider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, EXPIRED_TOKEN, FRESH_TOKEN);
+  const recoveringHttp = new FakeHttp(
+    createTokenScenario(
+      { [FRESH_TOKEN]: { status: 201, body: { file_infos: [uploadedFileInfo, emptyFileInfo], client_ids: [] } } },
+      { status: 401, body: SESSION_EXPIRED_BODY },
+    ),
+  );
+  const client = createClient(recoveringProvider, recoveringHttp).withCallContext(interactiveContext);
+
+  const result = await client.uploadFiles(CHANNEL_ID, [
+    {
+      fileName: 'quote"line\n.png',
+      byteLength: FILE_BYTES.byteLength,
+      createStream: () => {
+        streamCreations += 1;
+        return Readable.from([Buffer.from(FILE_BYTES)], { objectMode: false });
+      },
+    },
+    {
+      fileName: 'empty.txt',
+      byteLength: 0,
+      createStream: () => Readable.from([], { objectMode: false }),
+    },
+  ]);
+
+  assert.deepEqual(result, [uploadedFileInfo, emptyFileInfo]);
+  assert.equal(streamCreations, 2);
+  assert.equal(recoveringHttp.records.length, 2);
+  for (const record of recoveringHttp.records) {
+    assert.equal(record.contentType, `${MULTIPART_FORM_DATA_CONTENT_TYPE_PREFIX}${UPLOAD_BOUNDARY}`);
+    assert.ok(record.bodyBytes !== undefined);
+    assert.equal(record.contentLength, record.bodyBytes.byteLength.toString());
+    assert.ok(record.body?.includes('filename="quote%22line%0A.png"'));
+    assert.ok(record.body?.includes('filename="empty.txt"'));
+    assert.ok(Buffer.from(record.bodyBytes).includes(Buffer.from(FILE_BYTES)));
+  }
+
+  const failingProvider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, EXPIRED_TOKEN, FRESH_TOKEN);
+  const failingHttp = new FakeHttp(() => UNAUTHORIZED_REPLY);
+  await assert.rejects(
+    createClient(failingProvider, failingHttp)
+      .withCallContext(interactiveContext)
+      .uploadFiles(CHANNEL_ID, [{ fileName: 'empty.txt', byteLength: 0, createStream: () => Readable.from([]) }]),
+    {
+      code: AUTHENTICATION_ERROR_CODES.UNAUTHORIZED_AFTER_RETRY,
+      message: '[UNAUTHORIZED_AFTER_RETRY] Failed to upload file: 401 Unauthorized after sign-in',
+    },
+  );
+});
+
+test('C15: uploadFiles validates non-empty inputs and size stability, and createPost/patchPost pass optional file_ids', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const http = new FakeHttp(() => SUCCESS_REPLY);
+  const client = createClient(new StaticTokenProvider(STATIC_TOKEN), http);
+
+  await assert.rejects(client.uploadFiles(CHANNEL_ID, []), { message: 'Failed to upload file: no files provided' });
+  assert.equal(http.records.length, 0);
+
+  await assert.rejects(
+    client.uploadFiles(CHANNEL_ID, [
+      {
+        fileName: 'truncated.bin',
+        byteLength: 10,
+        createStream: () => Readable.from([Buffer.from('short')], { objectMode: false }),
+      },
+    ]),
+    { message: 'File size changed during upload of truncated.bin' },
+  );
+
+  await client.createPost(CHANNEL_ID, '', '', [FILE_ID]);
+  await client.patchPost('post-1', undefined, [FILE_ID]);
+  await client.patchPost('post-1', 'updated', []);
+
+  assert.deepEqual(describeRequests(http.records), [
+    {
+      method: 'POST',
+      url: `${MATTERMOST_URL}/posts`,
+      body: JSON.stringify({ channel_id: CHANNEL_ID, message: '', root_id: '', file_ids: [FILE_ID] }),
+    },
+    {
+      method: 'PUT',
+      url: `${MATTERMOST_URL}/posts/post-1/patch`,
+      body: JSON.stringify({ file_ids: [FILE_ID] }),
+    },
+    {
+      method: 'PUT',
+      url: `${MATTERMOST_URL}/posts/post-1/patch`,
+      body: JSON.stringify({ message: 'updated', file_ids: [] }),
+    },
+  ]);
 });

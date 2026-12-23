@@ -128,7 +128,9 @@ export const AUTHENTICATION_MODES = {
 export const AUTHORIZATION_HEADER_NAME = 'Authorization';
 export const BEARER_TOKEN_PREFIX = 'Bearer ';
 export const CONTENT_TYPE_HEADER_NAME = 'Content-Type';
+export const CONTENT_LENGTH_HEADER_NAME = 'Content-Length';
 export const JSON_CONTENT_TYPE = 'application/json';
+export const MULTIPART_FORM_DATA_CONTENT_TYPE_PREFIX = 'multipart/form-data; boundary=';
 export const HTTP_GET_METHOD = 'GET';
 export const HTTP_POST_METHOD = 'POST';
 export const HTTP_PUT_METHOD = 'PUT';

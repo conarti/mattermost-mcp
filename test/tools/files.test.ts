@@ -12,15 +12,23 @@ import {
   INLINE_IMAGE_MAX_BYTES,
   INLINE_SKIPPED_READ_FAILED_REASON,
   INLINE_SKIPPED_SIZE_REASON,
+  INVALID_CHANNEL_ID_MESSAGE,
+  INVALID_FILENAME_MESSAGE,
   INVALID_FILE_ID_MESSAGE,
+  INVALID_FILE_PATH_MESSAGE,
+  MISSING_UPLOADED_FILE_INFO_MESSAGE,
   PARTIAL_FILE_SUFFIX,
   createFileForbiddenMessage,
   createFileNotFoundMessage,
   createInlineSkippedTypeReason,
+  createLocalFileNotFoundMessage,
+  createLocalFilePermissionDeniedMessage,
+  createNotRegularFileMessage,
   decideInlineImage,
   expandHomeDirectory,
   handleDownloadFile,
   handleGetFileInfo,
+  handleUploadFile,
   resolveDownloadTarget,
   sanitizeFileName,
 } from '../../src/tools/files.js';
@@ -32,8 +40,10 @@ const MATTERMOST_URL = 'https://chat.example.test/api/v4';
 const CONFIG: Config = { mattermostUrl: MATTERMOST_URL, token: 'static-secret-token-0001', teamId: 'team-test' };
 const FILE_ID = 'abcdefghijklmnopqrstuvwxyz';
 const SERVER_FILE_ID = '0123456789abcdefghijklmnop';
+const CHANNEL_ID = 'channel0000000000000000001';
 const FILE_INFO_URL = `${MATTERMOST_URL}/files/${FILE_ID}/info`;
 const FILE_URL = `${MATTERMOST_URL}/files/${FILE_ID}`;
+const FILES_UPLOAD_URL = `${MATTERMOST_URL}/files`;
 const FILE_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0xff]);
 const PNG_FILE_INFO: FileInfo = {
   id: FILE_ID,
@@ -414,4 +424,131 @@ test('D15: a failure to read the saved file for inline returns success with inli
   const output = parseTextContent(result);
   assert.equal(output.inline_skipped_reason, INLINE_SKIPPED_READ_FAILED_REASON);
   assert.deepEqual(await readdir(dirname(output.path)), [basename(output.path)]);
+});
+
+test('D16: upload file rejects invalid channel_id, file_path, filename, missing files, directories and unreadable files without HTTP requests', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const environment = await createDownloadEnvironment();
+  const existingFilePath = join(environment.cwd, 'screenshot.png');
+  const existingDirectoryPath = join(environment.cwd, 'folder');
+  await writeFile(existingFilePath, FILE_BYTES);
+  await mkdir(existingDirectoryPath);
+  const http = new FakeHttp(() => ({ status: 201, body: { file_infos: [PNG_FILE_INFO] } }));
+  const client = createClient(http);
+
+  for (const invalidChannelId of ['short', '../channel', CHANNEL_ID.toUpperCase()]) {
+    const result: ToolResult = await handleUploadFile(client, { channel_id: invalidChannelId, file_path: existingFilePath }, environment);
+    assert.equal(result.isError, true, invalidChannelId);
+    assert.equal(parseTextContent(result).error, INVALID_CHANNEL_ID_MESSAGE);
+  }
+
+  for (const invalidFilePath of ['', '   ', undefined as unknown as string, 123 as unknown as string]) {
+    const result: ToolResult = await handleUploadFile(client, { channel_id: CHANNEL_ID, file_path: invalidFilePath }, environment);
+    assert.equal(result.isError, true, String(invalidFilePath));
+    assert.equal(parseTextContent(result).error, INVALID_FILE_PATH_MESSAGE);
+  }
+
+  for (const invalidFileName of ['', '.', '..', 'sub/file.png', 'sub\\file.png', 42 as unknown as string]) {
+    const result: ToolResult = await handleUploadFile(
+      client,
+      { channel_id: CHANNEL_ID, file_path: existingFilePath, filename: invalidFileName },
+      environment,
+    );
+    assert.equal(result.isError, true, String(invalidFileName));
+    assert.equal(parseTextContent(result).error, INVALID_FILENAME_MESSAGE);
+  }
+
+  const missingResult: ToolResult = await handleUploadFile(client, { channel_id: CHANNEL_ID, file_path: 'missing.png' }, environment);
+  assert.equal(missingResult.isError, true);
+  assert.equal(parseTextContent(missingResult).error, createLocalFileNotFoundMessage('missing.png'));
+
+  const directoryResult: ToolResult = await handleUploadFile(client, { channel_id: CHANNEL_ID, file_path: 'folder' }, environment);
+  assert.equal(directoryResult.isError, true);
+  assert.equal(parseTextContent(directoryResult).error, createNotRegularFileMessage('folder'));
+
+  const permissionError = Object.assign(new Error('permission denied'), { code: 'EACCES' });
+  const deniedResult: ToolResult = await handleUploadFile(
+    client,
+    { channel_id: CHANNEL_ID, file_path: 'screenshot.png' },
+    {
+      ...environment,
+      fileSystem: {
+        stat: async () => ({ size: 10, isFile: () => true, isDirectory: () => false }),
+        access: async () => {
+          throw permissionError;
+        },
+        createReadStream: () => Readable.from([]),
+      },
+    },
+  );
+  assert.equal(deniedResult.isError, true);
+  assert.equal(parseTextContent(deniedResult).error, createLocalFilePermissionDeniedMessage('screenshot.png'));
+  assert.equal(http.records.length, 0);
+});
+
+test('D17: upload file resolves ~ and relative paths, honors optional filename, handles empty files and returns formatted metadata', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const environment = await createDownloadEnvironment();
+  await writeFile(join(environment.homeDirectory, 'tmp-shot.bin'), FILE_BYTES);
+  await writeFile(join(environment.cwd, 'empty.txt'), '');
+
+  const http = new FakeHttp(() => ({ status: 201, body: { file_infos: [PNG_FILE_INFO], client_ids: [] } }));
+  const imageResult: ToolResult = await handleUploadFile(
+    createClient(http),
+    { channel_id: CHANNEL_ID, file_path: '~/tmp-shot.bin', filename: 'diagram.png' },
+    environment,
+  );
+
+  assert.equal(imageResult.isError, undefined);
+  assert.deepEqual(parseTextContent(imageResult), {
+    id: FILE_ID,
+    name: 'screenshot.png',
+    extension: 'png',
+    size: FILE_BYTES.byteLength,
+    mime_type: 'image/png',
+    width: 800,
+    height: 600,
+  });
+  assert.equal(http.records.length, 1);
+  assert.equal(http.records[0].method, 'POST');
+  assert.equal(http.records[0].url, FILES_UPLOAD_URL);
+  assert.ok(http.records[0].body?.includes(`name="channel_id"\r\n\r\n${CHANNEL_ID}\r\n`));
+  assert.ok(http.records[0].body?.includes('filename="diagram.png"'));
+  assert.ok(http.records[0].bodyBytes !== undefined && Buffer.from(http.records[0].bodyBytes).includes(FILE_BYTES));
+
+  const emptyFileInfo: FileInfo = { id: SERVER_FILE_ID, name: 'empty.txt', extension: 'txt', size: 0, mime_type: 'text/plain' };
+  const emptyHttp = new FakeHttp(() => ({ status: 201, body: { file_infos: [emptyFileInfo] } }));
+  const emptyResult: ToolResult = await handleUploadFile(
+    createClient(emptyHttp),
+    { channel_id: CHANNEL_ID, file_path: 'empty.txt' },
+    environment,
+  );
+  assert.equal(emptyResult.isError, undefined);
+  assert.deepEqual(parseTextContent(emptyResult), emptyFileInfo);
+  assert.ok(emptyHttp.records[0].body?.includes('filename="empty.txt"'));
+});
+
+test('D18: upload file surfaces server errors such as 413 MaxFileSize and rejects missing file_infos', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const environment = await createDownloadEnvironment();
+  await writeFile(join(environment.cwd, 'huge.bin'), FILE_BYTES);
+
+  const tooLargeBody = '{"id":"api.file.upload_file.too_large.app_error","message":"File exceeds MaxFileSize."}';
+  const tooLargeHttp = new FakeHttp(() => ({ status: 413, body: tooLargeBody }));
+  const tooLargeResult: ToolResult = await handleUploadFile(
+    createClient(tooLargeHttp),
+    { channel_id: CHANNEL_ID, file_path: 'huge.bin' },
+    environment,
+  );
+  assert.equal(tooLargeResult.isError, true);
+  assert.equal(parseTextContent(tooLargeResult).error, `Failed to upload file: 413 Payload Too Large - ${tooLargeBody}`);
+
+  const emptyResponseHttp = new FakeHttp(() => ({ status: 201, body: { file_infos: [] } }));
+  const emptyResponseResult: ToolResult = await handleUploadFile(
+    createClient(emptyResponseHttp),
+    { channel_id: CHANNEL_ID, file_path: 'huge.bin' },
+    environment,
+  );
+  assert.equal(emptyResponseResult.isError, true);
+  assert.equal(parseTextContent(emptyResponseResult).error, MISSING_UPLOADED_FILE_INFO_MESSAGE);
 });

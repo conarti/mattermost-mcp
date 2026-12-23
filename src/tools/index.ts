@@ -22,8 +22,10 @@ import {
 import {
   getFileInfoTool,
   downloadFileTool,
+  uploadFileTool,
   handleGetFileInfo,
-  handleDownloadFile
+  handleDownloadFile,
+  handleUploadFile
 } from "./files.js";
 import { 
   getUsersTool, 
@@ -51,6 +53,7 @@ export const tools: Tool[] = [
   editPostTool,
   getFileInfoTool,
   downloadFileTool,
+  uploadFileTool,
   getUsersTool,
   getUserProfileTool,
   runMonitoringTool
@@ -71,6 +74,7 @@ export const toolHandlers: Record<string, Function> = {
   mattermost_edit_post: handleEditPost,
   mattermost_get_file_info: handleGetFileInfo,
   mattermost_download_file: handleDownloadFile,
+  mattermost_upload_file: handleUploadFile,
   mattermost_get_users: handleGetUsers,
   mattermost_get_user_profile: handleGetUserProfile,
   mattermost_run_monitoring: handleRunMonitoring

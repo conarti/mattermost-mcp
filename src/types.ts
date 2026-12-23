@@ -9,13 +9,17 @@ export interface ListChannelsArgs {
 
 export interface PostMessageArgs {
   channel_id: string;
-  message: string;
+  message?: string;
+  file_paths?: string[];
+  file_ids?: string[];
 }
 
 export interface ReplyToThreadArgs {
   channel_id: string;
   post_id: string;
-  message: string;
+  message?: string;
+  file_paths?: string[];
+  file_ids?: string[];
 }
 
 export interface AddReactionArgs {
@@ -58,13 +62,21 @@ export interface DownloadFileArgs {
   inline?: boolean;
 }
 
+export interface UploadFileArgs {
+  channel_id: string;
+  file_path: string;
+  filename?: string;
+}
+
 export interface GetPostArgs {
   post_id: string;
 }
 
 export interface EditPostArgs {
   post_id: string;
-  message: string;
+  message?: string;
+  file_paths?: string[];
+  file_ids?: string[];
 }
 
 // Mattermost API response types
@@ -172,10 +184,21 @@ export interface UsersResponse {
   total_count: number;
 }
 
+export interface UploadFileStreamInput {
+  fileName: string;
+  byteLength: number;
+  createStream: () => NodeJS.ReadableStream;
+}
+
+export interface UploadFilesResponse {
+  file_infos: FileInfo[];
+  client_ids?: string[];
+}
+
 export interface HttpRequest {
   method: 'GET' | 'POST' | 'PUT';
   headers: Record<string, string>;
-  body?: string;
+  body?: string | NodeJS.ReadableStream;
   signal?: AbortSignal;
   /** Без значения запрос следует редиректам, как в 1.1.2 */
   redirect?: 'follow' | 'manual' | 'error';
