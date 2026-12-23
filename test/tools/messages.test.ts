@@ -21,6 +21,7 @@ import {
   INVALID_POST_ID_MESSAGE,
   createPostNotFoundMessage,
   editPostTool,
+  handleAddReaction,
   handleEditPost,
   handleGetPost,
   handlePostMessage,
@@ -599,4 +600,61 @@ test('E14: when file upload succeeds and createPost or patchPost fails, the erro
   const editError: string = parseTextContent(editFailResult).error;
   assert.ok(editError.includes(EDIT_POST_FORBIDDEN_HINT), editError);
   assert.ok(editError.endsWith(`(uploaded file_ids: ${UPLOADED_FILE_ID_1})`), editError);
+});
+
+test('E15: add_reaction sends current user_id, strips surrounding colons, preserves +1 and formats the response', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const meUrl = `${MATTERMOST_URL}/users/me`;
+  const reactionsUrl = `${MATTERMOST_URL}/reactions`;
+  const http = new FakeHttp((_token, record) => {
+    if (record.url === meUrl) {
+      return { status: 200, body: { id: 'user-1' } };
+    }
+    const payload = JSON.parse(record.body ?? '{}') as Record<string, unknown>;
+    return { status: 200, body: { ...payload, create_at: CREATE_AT } };
+  });
+  const client = createClient(http);
+
+  const firstResult: ToolResult = await handleAddReaction(client, {
+    channel_id: CHANNEL_ID,
+    post_id: POST_ID,
+    emoji_name: ':thumbsup:',
+  });
+  assert.equal(firstResult.isError, undefined);
+  assert.deepEqual(parseTextContent(firstResult), {
+    post_id: POST_ID,
+    user_id: 'user-1',
+    emoji_name: 'thumbsup',
+    create_at: new Date(CREATE_AT).toISOString(),
+  });
+
+  const secondResult: ToolResult = await handleAddReaction(client, {
+    channel_id: CHANNEL_ID,
+    post_id: POST_ID,
+    emoji_name: '+1',
+  });
+  assert.equal(secondResult.isError, undefined);
+  assert.deepEqual(parseTextContent(secondResult), {
+    post_id: POST_ID,
+    user_id: 'user-1',
+    emoji_name: '+1',
+    create_at: new Date(CREATE_AT).toISOString(),
+  });
+
+  assert.deepEqual(
+    http.records.map(({ method, url, body }) => ({ method, url, body })),
+    [
+      { method: 'GET', url: meUrl, body: undefined },
+      {
+        method: 'POST',
+        url: reactionsUrl,
+        body: JSON.stringify({ user_id: 'user-1', post_id: POST_ID, emoji_name: 'thumbsup' }),
+      },
+      {
+        method: 'POST',
+        url: reactionsUrl,
+        body: JSON.stringify({ user_id: 'user-1', post_id: POST_ID, emoji_name: '+1' }),
+      },
+    ],
+  );
 });

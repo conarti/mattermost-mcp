@@ -48,8 +48,14 @@ const REQUEST_CANCELLED_DESCRIPTION = 'request cancelled by caller';
 const MULTIPART_BOUNDARY_PREFIX = '----mattermost-mcp-';
 const MULTIPART_LINE_BREAK = '\r\n';
 const OCTET_STREAM_CONTENT_TYPE = 'application/octet-stream';
+const CURRENT_USER_FAILURE_MESSAGE = 'Failed to get current user';
 
 const authenticationLogger = createStderrAuthenticationLogger();
+
+/** Срезает обрамляющие пробелы и двоеточия (`:thumbsup:` -> `thumbsup`), сохраняя имена вроде `+1` */
+function normalizeEmojiName(emojiName: string): string {
+  return emojiName.trim().replace(/^:+|:+$/g, '');
+}
 
 function escapeMultipartHeaderParameter(value: string): string {
   return value.replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/"/g, '%22');
@@ -137,12 +143,25 @@ export interface MattermostClientDependencies {
   createMultipartBoundary?: () => string;
 }
 
+interface CachedCurrentUser {
+  readonly token: string;
+  readonly userId: string;
+}
+
+interface CurrentUserCache {
+  current?: CachedCurrentUser;
+}
+
 interface MattermostRequestOptions {
   method: HttpRequest['method'];
   url: string;
   body?: unknown;
   /** Фабрика потокового тела и заголовков: создаётся заново при повторе после 401 */
   createRawRequest?: () => { headers: Record<string, string>; body: NodeJS.ReadableStream };
+  /** Асинхронная подготовка JSON-тела под конкретный токен, включая повтор после 401 */
+  prepareBodyForToken?: (
+    token: string,
+  ) => Promise<{ ok: true; body: unknown } | { ok: false; unauthorizedResponse: HttpResponse }>;
   failureMessage: string;
   includeResponseBodyInError: boolean;
   /** Статус ответа и тело ошибки в stderr, как делал getChannels в 1.1.2 */
@@ -167,6 +186,8 @@ export class MattermostClient {
   private readonly fetchImplementation: HttpFetch;
   private readonly callContext: RequestCallContext;
   private readonly createMultipartBoundary: () => string;
+  /** Кэш user_id текущего пользователя, привязанный к токену и разделяемый между представлениями withCallContext */
+  private currentUserCache: CurrentUserCache = {};
   private baseUrl: string;
   private teamId: string;
 
@@ -180,15 +201,17 @@ export class MattermostClient {
     this.teamId = this.config.teamId;
   }
 
-  /** Представление клиента для одного вызова инструмента: общий провайдер токена, свой контекст */
+  /** Представление клиента для одного вызова инструмента: общий провайдер токена и кэш пользователя, свой контекст */
   withCallContext(callContext: RequestCallContext): MattermostClient {
-    return new MattermostClient({
+    const view = new MattermostClient({
       config: this.config,
       tokenProvider: this.tokenProvider,
       fetchImplementation: this.fetchImplementation,
       callContext,
       createMultipartBoundary: this.createMultipartBoundary,
     });
+    view.currentUserCache = this.currentUserCache;
+    return view;
   }
 
   get authenticationMode(): AuthenticationMode {
@@ -201,13 +224,13 @@ export class MattermostClient {
   }
 
   private async request<ResponseBody>(options: MattermostRequestOptions): Promise<ResponseBody> {
-    const response = await this.authorizedSend(options);
+    const { response } = await this.authorizedSend(options);
     return (await response.json()) as ResponseBody;
   }
 
   /** Тело отдаётся потоком без чтения в память, читает его вызывающий */
   private async requestBinary(options: MattermostRequestOptions): Promise<NodeJS.ReadableStream> {
-    const response = await this.authorizedSend({ ...options, sendJsonContentType: false });
+    const { response } = await this.authorizedSend({ ...options, sendJsonContentType: false });
     if (response.body === null) {
       throw new Error(`${options.failureMessage}: empty response body`);
     }
@@ -215,12 +238,15 @@ export class MattermostClient {
   }
 
   /** Ровно один повтор после 401: провайдер получает отвергнутый токен, в статическом режиме повтора нет */
-  private async authorizedSend(options: MattermostRequestOptions): Promise<HttpResponse> {
-    const token = await this.tokenProvider.getToken(this.callContext);
+  private async authorizedSend(options: MattermostRequestOptions): Promise<{ response: HttpResponse; token: string }> {
+    let token = await this.tokenProvider.getToken(this.callContext);
     this.throwIfCallCancelled(options);
-    let response = await this.send(options, token);
+    let response = await this.sendWithPreparedBody(options, token);
 
     if (response.status === HTTP_STATUS_UNAUTHORIZED) {
+      if (this.currentUserCache.current?.token === token) {
+        this.currentUserCache.current = undefined;
+      }
       const recoveredToken = await this.tokenProvider.recoverFromUnauthorized(token, this.callContext);
       if (recoveredToken === undefined) {
         throw await this.createFailureError(options, response);
@@ -228,7 +254,8 @@ export class MattermostClient {
       /* Непрочитанное тело отвергнутого ответа держит соединение до сборки мусора */
       await response.text().catch(() => undefined);
       this.throwIfCallCancelled(options);
-      response = await this.send(options, recoveredToken);
+      token = recoveredToken;
+      response = await this.sendWithPreparedBody(options, token);
       if (response.status === HTTP_STATUS_UNAUTHORIZED) {
         authenticationLogger(REQUEST_STILL_UNAUTHORIZED_MESSAGE);
         throw new MattermostAuthenticationError(
@@ -242,7 +269,49 @@ export class MattermostClient {
       throw await this.createFailureError(options, response);
     }
 
-    return response;
+    return { response, token };
+  }
+
+  private async sendWithPreparedBody(options: MattermostRequestOptions, token: string): Promise<HttpResponse> {
+    if (options.prepareBodyForToken === undefined) {
+      return this.send(options, token);
+    }
+    const prepared = await options.prepareBodyForToken(token);
+    if (!prepared.ok) {
+      return prepared.unauthorizedResponse;
+    }
+    this.throwIfCallCancelled(options);
+    return this.send({ ...options, body: prepared.body }, token);
+  }
+
+  private async resolveCurrentUserIdForToken(
+    token: string,
+  ): Promise<{ ok: true; userId: string } | { ok: false; unauthorizedResponse: HttpResponse }> {
+    if (this.currentUserCache.current?.token === token) {
+      return { ok: true, userId: this.currentUserCache.current.userId };
+    }
+
+    this.currentUserCache.current = undefined;
+    const currentUserOptions: MattermostRequestOptions = {
+      method: HTTP_GET_METHOD,
+      url: `${this.baseUrl}${CURRENT_USER_API_PATH}`,
+      failureMessage: CURRENT_USER_FAILURE_MESSAGE,
+      includeResponseBodyInError: false,
+    };
+    const response = await this.send(currentUserOptions, token);
+    if (response.status === HTTP_STATUS_UNAUTHORIZED) {
+      return { ok: false, unauthorizedResponse: response };
+    }
+    if (!response.ok) {
+      throw await this.createFailureError(currentUserOptions, response);
+    }
+
+    const user = (await response.json()) as UserProfile;
+    if (typeof user.id !== 'string' || user.id.length === 0) {
+      throw new Error(`${CURRENT_USER_FAILURE_MESSAGE}: missing user id`);
+    }
+    this.currentUserCache.current = { token, userId: user.id };
+    return { ok: true, userId: user.id };
   }
 
   /** Вход, дождавшийся отмены вызова, сохраняет токен в сессии, но действие вызова уже не отправляется */
@@ -496,12 +565,23 @@ export class MattermostClient {
   }
 
   async addReaction(postId: string, emojiName: string): Promise<Reaction> {
+    const normalizedEmojiName = normalizeEmojiName(emojiName);
     return this.request<Reaction>({
       method: HTTP_POST_METHOD,
       url: `${this.baseUrl}/reactions`,
-      body: {
-        post_id: postId,
-        emoji_name: emojiName
+      prepareBodyForToken: async (token) => {
+        const currentUser = await this.resolveCurrentUserIdForToken(token);
+        if (!currentUser.ok) {
+          return currentUser;
+        }
+        return {
+          ok: true,
+          body: {
+            user_id: currentUser.userId,
+            post_id: postId,
+            emoji_name: normalizedEmojiName,
+          },
+        };
       },
       failureMessage: 'Failed to add reaction',
       includeResponseBodyInError: false,
@@ -540,12 +620,17 @@ export class MattermostClient {
   }
 
   async getMe(): Promise<UserProfile> {
-    return this.request<UserProfile>({
+    const { response, token } = await this.authorizedSend({
       method: HTTP_GET_METHOD,
       url: `${this.baseUrl}${CURRENT_USER_API_PATH}`,
-      failureMessage: 'Failed to get current user',
+      failureMessage: CURRENT_USER_FAILURE_MESSAGE,
       includeResponseBodyInError: false,
     });
+    const user = (await response.json()) as UserProfile;
+    if (typeof user.id === 'string' && user.id.length > 0) {
+      this.currentUserCache.current = { token, userId: user.id };
+    }
+    return user;
   }
 
   /** Включает приватные каналы и личные сообщения */

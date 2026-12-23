@@ -71,6 +71,8 @@ const NON_API_MEMBER_NAMES = [
   'withCallContext',
   'request',
   'authorizedSend',
+  'sendWithPreparedBody',
+  'resolveCurrentUserIdForToken',
   'requestBinary',
   'throwIfCallCancelled',
   'send',
@@ -240,7 +242,14 @@ const PUBLIC_METHOD_CALLS: readonly PublicMethodCall[] = [
   {
     name: 'addReaction',
     call: (client) => client.addReaction('post-1', 'thumbsup'),
-    expectedRequests: [{ method: 'POST', url: `${MATTERMOST_URL}/reactions`, body: '{"post_id":"post-1","emoji_name":"thumbsup"}' }],
+    expectedRequests: [
+      { method: 'GET', url: `${MATTERMOST_URL}/users/me`, body: undefined },
+      {
+        method: 'POST',
+        url: `${MATTERMOST_URL}/reactions`,
+        body: `{"user_id":"${USER_ID}","post_id":"post-1","emoji_name":"thumbsup"}`,
+      },
+    ],
     serverErrorMessage: `Failed to add reaction: ${SERVER_ERROR_STATUS_DESCRIPTION}`,
   },
   {
@@ -859,4 +868,136 @@ test('C15: uploadFiles validates non-empty inputs and size stability, and create
       body: JSON.stringify({ message: 'updated', file_ids: [] }),
     },
   ]);
+});
+
+test('C16: addReaction resolves and caches user_id per token across call views, invalidates on token change, and normalizes emoji names', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const reactionsUrl = `${MATTERMOST_URL}/reactions`;
+  const meUrl = `${MATTERMOST_URL}/users/me`;
+  const provider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, FIRST_PROVIDER_TOKEN, undefined);
+  const http = new FakeHttp((token, record) => {
+    if (record.url === meUrl) {
+      return { status: 200, body: { id: token === SECOND_PROVIDER_TOKEN ? OTHER_USER_ID : USER_ID } };
+    }
+    const parsedBody = JSON.parse(record.body ?? '{}') as Record<string, unknown>;
+    return { status: 200, body: { ...parsedBody, create_at: START_MILLISECONDS } };
+  });
+  const client = createClient(provider, http);
+
+  const firstReaction = await client.withCallContext(createInteractiveContext()).addReaction('post-1', ':thumbsup:');
+  assert.deepEqual(firstReaction, {
+    user_id: USER_ID,
+    post_id: 'post-1',
+    emoji_name: 'thumbsup',
+    create_at: START_MILLISECONDS,
+  });
+
+  /* Повторные реакции с тем же токеном в других контекстах переиспользуют кэш без запроса /users/me */
+  await client.withCallContext(createInteractiveContext()).addReaction('post-2', '+1');
+  await client.addReaction('post-3', '  :+1:  ');
+
+  /* Смена токена сбрасывает кэш user_id и загружает нового пользователя */
+  provider.currentToken = SECOND_PROVIDER_TOKEN;
+  const secondUserReaction = await client.withCallContext(createInteractiveContext()).addReaction('post-4', '::rocket::');
+  assert.deepEqual(secondUserReaction, {
+    user_id: OTHER_USER_ID,
+    post_id: 'post-4',
+    emoji_name: 'rocket',
+    create_at: START_MILLISECONDS,
+  });
+  await client.addReaction('post-5', 'heart');
+
+  assert.deepEqual(describeRequests(http.records), [
+    { method: 'GET', url: meUrl, body: undefined },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: USER_ID, post_id: 'post-1', emoji_name: 'thumbsup' }) },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: USER_ID, post_id: 'post-2', emoji_name: '+1' }) },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: USER_ID, post_id: 'post-3', emoji_name: '+1' }) },
+    { method: 'GET', url: meUrl, body: undefined },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: OTHER_USER_ID, post_id: 'post-4', emoji_name: 'rocket' }) },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: OTHER_USER_ID, post_id: 'post-5', emoji_name: 'heart' }) },
+  ]);
+});
+
+test('C17: addReaction re-fetches user_id after a 401 retry and fails with UNAUTHORIZED_AFTER_RETRY on a second 401', async (t) => {
+  t.mock.method(console, 'error', () => undefined);
+  const reactionsUrl = `${MATTERMOST_URL}/reactions`;
+  const meUrl = `${MATTERMOST_URL}/users/me`;
+  const interactiveContext = createInteractiveContext();
+
+  /* 1. Кэш уже заполнен для EXPIRED_TOKEN, затем POST /reactions получает 401 и обновляет токен на другого пользователя */
+  const cachedProvider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, EXPIRED_TOKEN, FRESH_TOKEN);
+  const cachedHttp = new FakeHttp((_token, record) => {
+    if (record.url === meUrl) {
+      return { status: 200, body: { id: USER_ID } };
+    }
+    return { status: 200, body: { ...JSON.parse(record.body ?? '{}'), create_at: START_MILLISECONDS } };
+  });
+  const cachedClient = createClient(cachedProvider, cachedHttp);
+  await cachedClient.withCallContext(interactiveContext).addReaction('post-1', 'thumbsup');
+
+  cachedHttp.setScenario((token, record) => {
+    if (token !== FRESH_TOKEN) {
+      return UNAUTHORIZED_REPLY;
+    }
+    if (record.url === meUrl) {
+      return { status: 200, body: { id: OTHER_USER_ID } };
+    }
+    return { status: 200, body: { ...JSON.parse(record.body ?? '{}'), create_at: START_MILLISECONDS } };
+  });
+  const afterRecoveryStart = cachedHttp.records.length;
+  const recoveredReaction = await cachedClient.withCallContext(interactiveContext).addReaction('post-2', ':tada:');
+  assert.deepEqual(recoveredReaction, {
+    user_id: OTHER_USER_ID,
+    post_id: 'post-2',
+    emoji_name: 'tada',
+    create_at: START_MILLISECONDS,
+  });
+
+  /* После восстановления кэш хранит OTHER_USER_ID для FRESH_TOKEN */
+  cachedProvider.currentToken = FRESH_TOKEN;
+  await cachedClient.withCallContext(interactiveContext).addReaction('post-3', 'eyes');
+
+  assert.deepEqual(describeRequests(cachedHttp.records.slice(afterRecoveryStart)), [
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: USER_ID, post_id: 'post-2', emoji_name: 'tada' }) },
+    { method: 'GET', url: meUrl, body: undefined },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: OTHER_USER_ID, post_id: 'post-2', emoji_name: 'tada' }) },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: OTHER_USER_ID, post_id: 'post-3', emoji_name: 'eyes' }) },
+  ]);
+  assert.equal(cachedProvider.recoverCalls.length, 1);
+
+  /* 2. Пустой кэш: 401 приходит уже на /users/me, повтор использует FRESH_TOKEN */
+  const coldProvider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, EXPIRED_TOKEN, FRESH_TOKEN);
+  const coldHttp = new FakeHttp((token, record) => {
+    if (token !== FRESH_TOKEN) {
+      return UNAUTHORIZED_REPLY;
+    }
+    if (record.url === meUrl) {
+      return { status: 200, body: { id: OTHER_USER_ID } };
+    }
+    return { status: 200, body: { ...JSON.parse(record.body ?? '{}'), create_at: START_MILLISECONDS } };
+  });
+  await createClient(coldProvider, coldHttp).withCallContext(interactiveContext).addReaction('post-4', 'wave');
+  assert.deepEqual(describeRequests(coldHttp.records), [
+    { method: 'GET', url: meUrl, body: undefined },
+    { method: 'GET', url: meUrl, body: undefined },
+    { method: 'POST', url: reactionsUrl, body: JSON.stringify({ user_id: OTHER_USER_ID, post_id: 'post-4', emoji_name: 'wave' }) },
+  ]);
+  assert.deepEqual(
+    coldHttp.records.map((record) => record.authorization),
+    [`Bearer ${EXPIRED_TOKEN}`, `Bearer ${FRESH_TOKEN}`, `Bearer ${FRESH_TOKEN}`],
+  );
+  assert.equal(coldProvider.recoverCalls.length, 1);
+
+  /* 3. Повторный 401 на /users/me завершается UNAUTHORIZED_AFTER_RETRY без зацикливания */
+  const failingProvider = new ScriptedTokenProvider(AUTHENTICATION_MODES.BROWSER, EXPIRED_TOKEN, FRESH_TOKEN);
+  const failingHttp = new FakeHttp(() => UNAUTHORIZED_REPLY);
+  await assert.rejects(
+    createClient(failingProvider, failingHttp).withCallContext(interactiveContext).addReaction('post-5', 'wave'),
+    {
+      code: AUTHENTICATION_ERROR_CODES.UNAUTHORIZED_AFTER_RETRY,
+      message: '[UNAUTHORIZED_AFTER_RETRY] Failed to add reaction: 401 Unauthorized after sign-in',
+    },
+  );
+  assert.equal(failingHttp.records.length, 2);
+  assert.equal(failingProvider.recoverCalls.length, 1);
 });
